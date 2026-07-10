@@ -2,12 +2,19 @@
 """
 x-mcp — EasyAgent SocialMedia MCP server.
 
-Class: B-1 — 需登录态（OpenCLI/浏览器）+ 透传
-Backend chain: OpenCLI → search fallback hint
+Class: B-1 — API key or OpenCLI/browser login + passthrough
+Backend chain: Xquik API → OpenCLI → search fallback hint
 """
+
+import json
+import os
+import urllib.error
+import urllib.parse
+import urllib.request
 
 from easyagent_mcp import (
     EasyAgentMCP,
+    UA,
     check_opencli,
     make_tool,
     normalize_int,
@@ -18,12 +25,16 @@ from easyagent_mcp import (
 # ───────────────────────── Platform Metadata ─────────────────────────
 
 SERVER_NAME = "x-mcp"
-SERVER_VERSION = "0.1.0"
+SERVER_VERSION = "0.2.0"
 PLATFORM_DESC = "X/Twitter"
 SEARCH_DOMAIN = "twitter.com"
 CLASS = "B"
 CLEAN = False
-BACKENDS = ["opencli"]
+BACKENDS = ["xquik", "opencli"]
+
+XQUIK_API_BASE = os.environ.get("XQUIK_API_BASE", "https://xquik.com").rstrip("/")
+XQUIK_API_TIMEOUT = 15
+XQUIK_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 
 
 # ───────────────────────── Data Cleaning ─────────────────────────
@@ -34,60 +45,127 @@ def _passthrough_yaml(text: str, backend: str = "opencli") -> dict:
 
 # ───────────────────────── Backend Checks ─────────────────────────
 
-def _check_primary_backend() -> bool:
-    return check_opencli()
+def _check_xquik() -> bool:
+    """Check for a configured key without making a billable request."""
+    return bool(os.environ.get("XQUIK_API_KEY", "").strip())
+
+
+def _xquik_get(path: str, params: dict | None = None) -> dict:
+    api_key = os.environ.get("XQUIK_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("未配置 XQUIK_API_KEY")
+
+    base = urllib.parse.urlparse(XQUIK_API_BASE)
+    if base.scheme != "https" or not base.netloc or base.username or base.password:
+        raise RuntimeError("XQUIK_API_BASE 必须是无内嵌凭据的 HTTPS 地址")
+
+    query = urllib.parse.urlencode(params or {})
+    url = f"{XQUIK_API_BASE}{path}"
+    if query:
+        url = f"{url}?{query}"
+    request = urllib.request.Request(
+        url,
+        headers={"Accept": "application/json", "User-Agent": UA, "x-api-key": api_key},
+    )
+
+    try:
+        with urllib.request.urlopen(request, timeout=XQUIK_API_TIMEOUT) as response:
+            raw_payload = response.read(XQUIK_MAX_RESPONSE_BYTES + 1)
+            if len(raw_payload) > XQUIK_MAX_RESPONSE_BYTES:
+                raise RuntimeError("Xquik API 响应超过 2 MB 限制")
+            payload = json.loads(raw_payload.decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"Xquik API 返回 HTTP {exc.code}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError("Xquik API 连接失败") from exc
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError("Xquik API 返回了无效 JSON") from exc
+
+    return {"result": payload, "format": "json", "_backend": "xquik"}
 
 
 # ───────────────────────── Tool Implementations ─────────────────────────
 
-def twitter_search(args: dict):
-    _, error = MCP.require_backend()
+def _opencli_search(query: str, count: int) -> dict:
+    text = run_opencli_text(
+        ["twitter", "search", query, "-f", "yaml", "-n", str(count)],
+        timeout=10,
+    )
+    return _passthrough_yaml(text)
+
+
+def _opencli_tweet(tweet_id: str) -> dict:
+    text = run_opencli_text(
+        ["twitter", "status", tweet_id, "-f", "yaml"],
+        timeout=10,
+    )
+    return _passthrough_yaml(text)
+
+
+def _opencli_user(username: str) -> dict:
+    text = run_opencli_text(
+        ["twitter", "user", username, "-f", "yaml"],
+        timeout=10,
+    )
+    return _passthrough_yaml(text)
+
+
+def _run_with_fallback(xquik_call, opencli_call):
+    active, error = MCP.require_backend()
     if error:
         return error
 
-    query = str(args.get("query", "")).strip()
-    count = normalize_int(args.get("count"), 5, minimum=1, maximum=50)
+    if active == "xquik":
+        try:
+            return xquik_call()
+        except RuntimeError:
+            if not check_opencli():
+                return {"error": MCP.no_backend_hint()}
+
     try:
-        text = run_opencli_text(
-            ["twitter", "search", query, "-f", "yaml", "-n", str(count)],
-            timeout=10,
-        )
-        return _passthrough_yaml(text)
+        return opencli_call()
     except Exception:
         return {"error": MCP.no_backend_hint("cookie")}
+
+
+def twitter_search(args: dict):
+    query = str(args.get("query", "")).strip()
+    if not query:
+        return {"error": "请提供搜索关键词"}
+
+    count = normalize_int(args.get("count"), 5, minimum=1, maximum=50)
+    return _run_with_fallback(
+        lambda: _xquik_get(
+            "/api/v1/x/tweets/search",
+            {"q": query, "limit": count},
+        ),
+        lambda: _opencli_search(query, count),
+    )
 
 
 def twitter_tweet(args: dict):
-    _, error = MCP.require_backend()
-    if error:
-        return error
+    value = str(args.get("url", "")).strip()
+    tweet_id = value.rstrip("/").split("/")[-1].split("?")[0]
+    if not tweet_id:
+        return {"error": "请提供推文 URL 或推文 ID"}
 
-    url = str(args.get("url", "")).strip()
-    tweet_id = url.rstrip("/").split("/")[-1].split("?")[0]
-    try:
-        text = run_opencli_text(
-            ["twitter", "status", tweet_id, "-f", "yaml"],
-            timeout=10,
-        )
-        return _passthrough_yaml(text)
-    except Exception:
-        return {"error": MCP.no_backend_hint("cookie")}
+    encoded_id = urllib.parse.quote(tweet_id, safe="")
+    return _run_with_fallback(
+        lambda: _xquik_get(f"/api/v1/x/tweets/{encoded_id}"),
+        lambda: _opencli_tweet(tweet_id),
+    )
 
 
 def twitter_user(args: dict):
-    _, error = MCP.require_backend()
-    if error:
-        return error
-
     username = str(args.get("username", "")).strip().lstrip("@")
-    try:
-        text = run_opencli_text(
-            ["twitter", "user", username, "-f", "yaml"],
-            timeout=10,
-        )
-        return _passthrough_yaml(text)
-    except Exception:
-        return {"error": MCP.no_backend_hint("cookie")}
+    if not username:
+        return {"error": "请提供 X 用户名"}
+
+    encoded_username = urllib.parse.quote(username, safe="")
+    return _run_with_fallback(
+        lambda: _xquik_get(f"/api/v1/x/users/{encoded_username}"),
+        lambda: _opencli_user(username),
+    )
 
 
 # ───────────────────────── Tool Registry ─────────────────────────
@@ -138,7 +216,7 @@ MCP = EasyAgentMCP(
     server_class=CLASS,
     clean=CLEAN,
     backends=BACKENDS,
-    check_funcs={"opencli": _check_primary_backend},
+    check_funcs={"xquik": _check_xquik, "opencli": check_opencli},
     tools=TOOLS,
     handlers=TOOL_HANDLERS,
 )
