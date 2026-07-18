@@ -6,6 +6,8 @@ Class: B-1 — API key or OpenCLI/browser login + passthrough
 Backend chain: Xquik API → OpenCLI → search fallback hint
 """
 
+from __future__ import annotations
+
 import json
 import os
 import urllib.error
@@ -56,7 +58,16 @@ def _xquik_get(path: str, params: dict | None = None) -> dict:
         raise RuntimeError("未配置 XQUIK_API_KEY")
 
     base = urllib.parse.urlparse(XQUIK_API_BASE)
-    if base.scheme != "https" or not base.netloc or base.username or base.password:
+    if (
+        base.scheme != "https"
+        or not base.netloc
+        or base.username
+        or base.password
+        or base.path not in ("", "/")
+        or base.params
+        or base.query
+        or base.fragment
+    ):
         raise RuntimeError("XQUIK_API_BASE 必须是无内嵌凭据的 HTTPS 地址")
 
     query = urllib.parse.urlencode(params or {})

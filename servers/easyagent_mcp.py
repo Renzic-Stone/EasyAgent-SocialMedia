@@ -7,6 +7,8 @@ an independent process, while common protocol, doctor, OpenCLI, and fallback
 behavior live here so product servers keep the same shape.
 """
 
+from __future__ import annotations
+
 import json
 import subprocess
 import sys
@@ -350,4 +352,3 @@ class EasyAgentMCP:
             pass
         except Exception:
             pass
-

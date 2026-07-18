@@ -245,6 +245,9 @@ python servers/x_mcp.py
 API 参数和响应结构以 [Xquik API 文档](https://docs.xquik.com/api-reference/overview)
 为准。
 
+Xquik is an independent third-party service. Not affiliated with X Corp.
+"Twitter" and "X" are trademarks of X Corp.
+
 ## License
 
 MIT
