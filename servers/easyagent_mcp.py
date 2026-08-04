@@ -10,10 +10,13 @@ behavior live here so product servers keep the same shape.
 import json
 import subprocess
 import sys
+import time
 
 
 OPENCLI_CMD = "opencli.cmd" if sys.platform == "win32" else "opencli"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+
+_OPENCLI_CACHE = {"timestamp": 0.0, "status": False}
 
 
 def make_tool(name: str, description: str, properties: dict | None = None,
@@ -44,8 +47,12 @@ def normalize_int(value, default: int, minimum: int = 1,
     return value
 
 
-def check_opencli() -> bool:
-    """Check OpenCLI daemon + Chrome extension, not platform login state."""
+def check_opencli(timeout: float = 1.0, cache_ttl: float = 60.0) -> bool:
+    """Check OpenCLI daemon + Chrome extension, using caching & strict timeout to prevent deadlocks."""
+    now = time.time()
+    if now - _OPENCLI_CACHE["timestamp"] < cache_ttl:
+        return _OPENCLI_CACHE["status"]
+
     try:
         result = subprocess.run(
             [OPENCLI_CMD, "daemon", "status"],
@@ -53,14 +60,19 @@ def check_opencli() -> bool:
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=10,
+            timeout=timeout,
         )
-        return "connected" in result.stdout.lower()
+        is_connected = "connected" in result.stdout.lower()
+        _OPENCLI_CACHE["timestamp"] = now
+        _OPENCLI_CACHE["status"] = is_connected
+        return is_connected
     except Exception:
+        _OPENCLI_CACHE["timestamp"] = now
+        _OPENCLI_CACHE["status"] = False
         return False
 
 
-def run_opencli(args: list[str], timeout: int = 15) -> subprocess.CompletedProcess:
+def run_opencli(args: list[str], timeout: int = 3) -> subprocess.CompletedProcess:
     return subprocess.run(
         [OPENCLI_CMD, *args],
         capture_output=True,
@@ -71,7 +83,7 @@ def run_opencli(args: list[str], timeout: int = 15) -> subprocess.CompletedProce
     )
 
 
-def run_opencli_text(args: list[str], timeout: int = 15) -> str:
+def run_opencli_text(args: list[str], timeout: int = 3) -> str:
     result = run_opencli(args, timeout=timeout)
     if result.returncode != 0:
         detail = result.stderr.strip() or result.stdout.strip() or "unknown error"
@@ -79,7 +91,7 @@ def run_opencli_text(args: list[str], timeout: int = 15) -> str:
     return result.stdout.strip()
 
 
-def run_opencli_json(args: list[str], timeout: int = 15):
+def run_opencli_json(args: list[str], timeout: int = 3):
     text = run_opencli_text(args, timeout=timeout)
     if not text:
         return None
@@ -245,18 +257,49 @@ class EasyAgentMCP:
                 "id": msg_id,
                 "result": {
                     "protocolVersion": "2024-11-05",
-                    "capabilities": {"tools": {}},
+                    "capabilities": {
+                        "tools": {},
+                        "resources": {},
+                        "prompts": {},
+                        "logging": {},
+                    },
                     "serverInfo": {
                         "name": self.server_name,
                         "version": self.server_version,
                     },
                 },
             }
+        if method == "notifications/initialized":
+            return None
+        if method == "ping":
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {},
+            }
         if method == "tools/list":
             return {
                 "jsonrpc": "2.0",
                 "id": msg_id,
                 "result": {"tools": self.tools()},
+            }
+        if method == "resources/list":
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {"resources": []},
+            }
+        if method == "prompts/list":
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {"prompts": []},
+            }
+        if method == "logging/setLevel":
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {},
             }
         if method == "tools/call":
             params = message.get("params", {})
@@ -268,18 +311,43 @@ class EasyAgentMCP:
                     params.get("arguments", {}),
                 ),
             }
+        
+        # Fallback for any unknown request with an ID to avoid client timeouts
+        if msg_id is not None:
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {},
+            }
         return None
 
     def run(self) -> None:
-        for line in sys.stdin:
-            line = line.strip()
-            if not line:
-                continue
+        if hasattr(sys.stdin, "reconfigure"):
             try:
-                message = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            response = self.handle_message(message)
-            if response is not None:
-                sys.stdout.write(json.dumps(response) + "\n")
-                sys.stdout.flush()
+                sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+        if hasattr(sys.stdout, "reconfigure"):
+            try:
+                sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+        try:
+            for line in sys.stdin:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    message = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                response = self.handle_message(message)
+                if response is not None:
+                    sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
+                    sys.stdout.flush()
+        except (EOFError, KeyboardInterrupt, BrokenPipeError):
+            pass
+        except Exception:
+            pass
+

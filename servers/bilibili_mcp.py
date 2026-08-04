@@ -77,7 +77,7 @@ def _bili_api(path: str, params: dict | None = None) -> dict:
         url += f"?{query}"
     try:
         request = urllib.request.Request(url, headers={"User-Agent": UA})
-        with urllib.request.urlopen(request, timeout=10) as response:
+        with urllib.request.urlopen(request, timeout=2) as response:
             return json.loads(response.read())
     except Exception as exc:
         return {"code": -1, "error": str(exc)}
