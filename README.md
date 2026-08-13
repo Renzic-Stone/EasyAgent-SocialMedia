@@ -50,7 +50,7 @@ Hermes Agent / Claude Code / Codex / Cursor …
    MCP 网关（进程隔离，按需启动）
         │
    ├── bilibili-mcp   →  [A-1] 公开API → 自动降级 OpenCLI → 搜索引擎兜底
-   ├── x-mcp          →  [B-1] OpenCLI → [Cookie失效] 搜索引擎兜底
+   ├── x-mcp          →  [B-1] Xquik API → OpenCLI → 搜索引擎兜底
    ├── xiaohongshu-mcp → [B-2] OpenCLI → [Cookie失效] 搜索引擎兜底
    └── reddit-mcp     →  [B-2] OpenCLI → [Cookie失效] 搜索引擎兜底
 ```
@@ -83,7 +83,7 @@ template/mcp_template.py      # 与成品同构的新平台模板
 | MCP | 类 | 文件 | 链路 |
 |-----|-----|------|------|
 | bilibili-mcp | A-1 | `servers/bilibili_mcp.py` | 公开API → 自动降级 OpenCLI → 搜索引擎兜底 |
-| x-mcp | B-1 | `servers/x_mcp.py` | OpenCLI → [Cookie失效] 搜索引擎兜底 |
+| x-mcp | B-1 | `servers/x_mcp.py` | Xquik API → OpenCLI → 搜索引擎兜底 |
 | xiaohongshu-mcp | B-2 | `servers/xiaohongshu_mcp.py` | OpenCLI → [Cookie失效] 搜索引擎兜底 |
 | reddit-mcp | B-2 | `servers/reddit_mcp.py` | OpenCLI → [Cookie失效] 搜索引擎兜底 |
 
@@ -104,7 +104,8 @@ Agent 请按以下流程执行：
 2. 询问用户：需要配置哪些平台？（如 B站、X、小红书、Reddit）
 3. 根据用户选择的平台，按以下规则操作：
    - [A 类] 零配置，直接注册即可使用
-   - [B 类] 先 npm install -g @jackwener/opencli（OpenCLI），再注册
+   - [B 类] X 可选配置 `XQUIK_API_KEY`；未配置时安装 OpenCLI，再注册
+   - [B 类] 其他平台先安装 OpenCLI，再注册
 4. 全部注册完成后，调每个 MCP 的 `doctor()` 确认后端通道状态
 5. 告知用户需装 Chrome 扩展，**必须提供可以直接点击的完整超链接**：
    https://chromewebstore.google.com/detail/opencli/ildkmabpimmkaediidaifkhjpohdnifk
@@ -215,6 +216,37 @@ MCP 协议层、`doctor()`、OpenCLI 检测、兜底提示和工具分发都在 
 | `xiaohongshu_search` / `xiaohongshu_note` / `xiaohongshu_comments` | 搜索 / 笔记 / 评论 | xiaohongshu-mcp |
 | `reddit_hot` / `reddit_search` / `reddit_post` / `reddit_subreddit` | 热门 / 搜索 / 阅读 / 版块 | reddit-mcp |
 | `doctor` | 后端状态诊断 | 全部 |
+
+## Xquik 结构化 X 后端（可选）
+
+`x-mcp` 会优先使用 [Xquik](https://xquik.com) 的结构化 REST API。它返回 JSON，
+不需要把浏览器 Cookie 交给 MCP 进程。未配置 API key 时，现有 OpenCLI 路径保持不变。
+
+1. 在 [Xquik Dashboard](https://dashboard.xquik.com) 创建 API key。
+2. 只在启动 MCP 的环境中设置 key，不要写入仓库：
+
+```bash
+export XQUIK_API_KEY="..."
+python servers/x_mcp.py
+```
+
+可选的自托管兼容端点可通过 `XQUIK_API_BASE` 配置；它必须是无内嵌凭据的 HTTPS
+地址。默认值是 `https://xquik.com`。`doctor()` 只检查 key 是否配置，不会为了健康检查
+发起计费请求。
+
+当前映射：
+
+| MCP tool | Xquik route |
+|----------|-------------|
+| `twitter_search` | `GET /api/v1/x/tweets/search` |
+| `twitter_tweet` | `GET /api/v1/x/tweets/{id}` |
+| `twitter_user` | `GET /api/v1/x/users/{username}` |
+
+API 参数和响应结构以 [Xquik API 文档](https://docs.xquik.com/api-reference/overview)
+为准。
+
+Xquik is an independent third-party service. Not affiliated with X Corp.
+"Twitter" and "X" are trademarks of X Corp.
 
 ## License
 
