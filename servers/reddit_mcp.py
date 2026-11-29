@@ -6,7 +6,7 @@ Class: B-2 — 需登录态（OpenCLI/浏览器）+ 数据清洗
 Backend chain: OpenCLI → search fallback hint
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 
 from easyagent_mcp import (
     EasyAgentMCP,
@@ -21,7 +21,7 @@ from easyagent_mcp import (
 # ───────────────────────── Platform Metadata ─────────────────────────
 
 SERVER_NAME = "reddit-mcp"
-SERVER_VERSION = "0.1.0"
+SERVER_VERSION = "0.2.0"
 PLATFORM_DESC = "Reddit"
 SEARCH_DOMAIN = "reddit.com"
 CLASS = "B"
@@ -31,19 +31,29 @@ BACKENDS = ["opencli"]
 
 # ───────────────────────── Data Cleaning ─────────────────────────
 
+def _normalize_subreddit(name: str) -> str:
+    text = str(name or "").strip().strip("/")
+    if text.lower().startswith("r/"):
+        text = text[2:]
+    return text.strip("/")
+
+
+def _format_author(value) -> str:
+    author = value or ""
+    if isinstance(author, dict):
+        author = author.get("name", "") or author.get("username", "")
+    author = str(author).strip()
+    if author and not author.startswith("u/") and author != "[deleted]":
+        return f"u/{author}"
+    return author
+
+
 def _clean_post(raw: dict) -> dict:
     if not isinstance(raw, dict):
         raw = {}
 
-    author = raw.get("author") or ""
-    if isinstance(author, dict):
-        author = author.get("name", "") or author.get("username", "")
-    if author and not str(author).startswith("u/"):
-        author = f"u/{author}"
-
-    subreddit = raw.get("subreddit_name_prefixed") or raw.get("subreddit") or ""
-    if isinstance(subreddit, str) and subreddit.startswith("r/"):
-        subreddit = subreddit[2:]
+    author = _format_author(raw.get("author"))
+    subreddit = _normalize_subreddit(raw.get("subreddit_name_prefixed") or raw.get("subreddit") or "")
 
     comments = 0
     for value in (raw.get("num_comments"), raw.get("comments")):
@@ -61,9 +71,11 @@ def _clean_post(raw: dict) -> dict:
     timestamp = raw.get("created_utc") or raw.get("created") or raw.get("timestamp")
     if isinstance(timestamp, (int, float)) and not isinstance(timestamp, bool):
         try:
-            created = datetime.utcfromtimestamp(timestamp).strftime("%Y-%m-%d")
+            created = datetime.fromtimestamp(timestamp, tz=timezone.utc).strftime("%Y-%m-%d")
         except (OSError, ValueError):
             created = str(timestamp)
+    elif isinstance(timestamp, str) and timestamp.strip():
+        created = timestamp.strip()
 
     preview = (
         raw.get("preview")
@@ -80,24 +92,81 @@ def _clean_post(raw: dict) -> dict:
             if preview:
                 break
 
+    score_raw = raw.get("score")
+    if score_raw is None:
+        score_raw = raw.get("upvotes")
+    if score_raw is None:
+        score_raw = raw.get("ups")
+
     result = {
-        "id": str(raw.get("id") or ""),
+        "id": str(raw.get("id") or raw.get("postId") or ""),
         "title": str(raw.get("title") or ""),
         "subreddit": str(subreddit or ""),
         "author": str(author or ""),
-        "score": normalize_int(raw.get("score") or raw.get("ups"), 0, minimum=0),
+        "score": normalize_int(score_raw, 0, minimum=0),
         "comments": comments,
         "url": str(url or ""),
-        "selftext": str(raw.get("selftext") or raw.get("body") or "")[:2000],
+        "selftext": str(raw.get("selftext") or raw.get("body") or raw.get("text") or "")[:2000],
         "created": created,
     }
     if preview:
         result["preview"] = str(preview)
+    gallery = raw.get("gallery_urls")
+    if isinstance(gallery, list) and gallery:
+        result["gallery_urls"] = gallery
     return {key: value for key, value in result.items() if key in ("id", "title") or value not in ("", [], None)}
 
 
 def _clean_posts(data) -> list:
     return [_clean_post(item) for item in unwrap_items(data, ("data", "items", "posts", "children", "list"))]
+
+
+def _is_read_rows(items: list) -> bool:
+    return bool(items) and isinstance(items[0], dict) and str(items[0].get("type", "")).upper() == "POST"
+
+
+def _clean_read_rows(items: list, url: str = "") -> dict:
+    """Clean OpenCLI `reddit read` output (`POST` header row + threaded comment rows)."""
+    post_row = items[0]
+    raw_text = str(post_row.get("text") or "")
+    if "\n\n" in raw_text:
+        title, selftext = raw_text.split("\n\n", 1)
+    elif "\n" in raw_text:
+        title, selftext = raw_text.split("\n", 1)
+    else:
+        title, selftext = raw_text, ""
+
+    comments = []
+    for row in items[1:]:
+        if not isinstance(row, dict):
+            continue
+        text = str(row.get("text") or "").strip()
+        if not text:
+            continue
+        entry = {
+            "level": str(row.get("type") or ""),
+            "author": _format_author(row.get("author")),
+            "score": normalize_int(row.get("score"), 0, minimum=0) if row.get("score") != "" else 0,
+            "text": text[:2000],
+        }
+        comments.append({k: v for k, v in entry.items() if k == "text" or v not in ("", None)})
+
+    result = {
+        "title": title.strip(),
+        "author": _format_author(post_row.get("author")),
+        "score": normalize_int(post_row.get("score"), 0, minimum=0),
+        "url": url,
+        "selftext": selftext.strip()[:2000],
+        "comments_count": len(comments),
+        "comments": comments,
+    }
+    preview = post_row.get("preview_image_url") or post_row.get("url_overridden_by_dest") or ""
+    if preview:
+        result["preview"] = str(preview)
+    gallery = post_row.get("gallery_urls")
+    if isinstance(gallery, list) and gallery:
+        result["gallery_urls"] = gallery
+    return {k: v for k, v in result.items() if k in ("title", "comments") or v not in ("", [], None)}
 
 
 # ───────────────────────── Backend Checks ─────────────────────────
@@ -113,15 +182,15 @@ def reddit_hot(args: dict):
     if error:
         return error
 
-    subreddit = str(args.get("subreddit", "")).strip()
+    subreddit = _normalize_subreddit(args.get("subreddit", ""))
     limit = normalize_int(args.get("limit"), 10, minimum=1, maximum=100)
     command = ["reddit", "hot", "--limit", str(limit), "-f", "json"]
     if subreddit:
-        command.append(subreddit)
+        command.extend(["--subreddit", subreddit])
     try:
         return _clean_posts(run_opencli_json(command))
-    except Exception:
-        return {"error": MCP.no_backend_hint("cookie")}
+    except Exception as exc:
+        return MCP.handle_opencli_error(exc)
 
 
 def reddit_search(args: dict):
@@ -135,8 +204,8 @@ def reddit_search(args: dict):
         return _clean_posts(
             run_opencli_json(["reddit", "search", query, "--limit", str(limit), "-f", "json"])
         )
-    except Exception:
-        return {"error": MCP.no_backend_hint("cookie")}
+    except Exception as exc:
+        return MCP.handle_opencli_error(exc)
 
 
 def reddit_post(args: dict):
@@ -148,13 +217,28 @@ def reddit_post(args: dict):
     try:
         data = run_opencli_json(["reddit", "read", url, "-f", "json"])
         items = unwrap_items(data, ("data", "items", "posts", "children", "list"))
+        if _is_read_rows(items):
+            return _clean_read_rows(items, url=url)
         return _clean_post(items[0] if items else data if isinstance(data, dict) else {})
-    except Exception:
-        return {"error": MCP.no_backend_hint("cookie")}
+    except Exception as exc:
+        return MCP.handle_opencli_error(exc)
 
 
 def reddit_subreddit(args: dict):
-    return reddit_hot({"subreddit": args.get("name", ""), "limit": args.get("limit", 10)})
+    _, error = MCP.require_backend()
+    if error:
+        return error
+
+    name = _normalize_subreddit(args.get("name", ""))
+    limit = normalize_int(args.get("limit"), 10, minimum=1, maximum=100)
+    if not name:
+        return reddit_hot({"limit": limit})
+    try:
+        return _clean_posts(
+            run_opencli_json(["reddit", "subreddit", name, "--limit", str(limit), "-f", "json"])
+        )
+    except Exception as exc:
+        return MCP.handle_opencli_error(exc)
 
 
 # ───────────────────────── Tool Registry ─────────────────────────
@@ -183,7 +267,7 @@ TOOLS = [
         {
             "url": {
                 "type": "string",
-                "description": "帖子完整 URL，如 https://www.reddit.com/r/subreddit/comments/abc123/...",
+                "description": "帖子完整 URL 或帖子 ID，如 https://www.reddit.com/r/subreddit/comments/abc123/...",
             }
         },
         ["url"],

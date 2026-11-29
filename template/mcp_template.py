@@ -41,7 +41,7 @@ except ModuleNotFoundError:
 # ───────────────────────── Platform Metadata ─────────────────────────
 
 SERVER_NAME = "platform-mcp"
-SERVER_VERSION = "0.1.0"
+SERVER_VERSION = "0.2.0"
 PLATFORM_DESC = "平台中文名"
 SEARCH_DOMAIN = "example.com"
 CLASS = "B"      # A=零配置/公开 API, B=需登录态/OpenCLI
@@ -93,8 +93,8 @@ def platform_search(args: dict):
     try:
         data = run_opencli_json(["platform", "search", query, "--limit", str(count), "-f", "json"])
         return _clean_items(data)[:count]
-    except Exception:
-        return {"error": MCP.no_backend_hint("cookie")}
+    except Exception as exc:
+        return MCP.handle_opencli_error(exc)
 
 
 # ───────────────────────── Tool Registry ─────────────────────────

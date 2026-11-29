@@ -8,6 +8,8 @@ behavior live here so product servers keep the same shape.
 """
 
 import json
+import os
+import shutil
 import subprocess
 import sys
 import time
@@ -15,8 +17,33 @@ import time
 
 OPENCLI_CMD = "opencli.cmd" if sys.platform == "win32" else "opencli"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+DEFAULT_OPENCLI_TIMEOUT = 30
+_SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 
 _OPENCLI_CACHE = {"timestamp": 0.0, "status": False}
+
+
+def _default_opencli_timeout() -> int:
+    raw = os.environ.get("EASYAGENT_OPENCLI_TIMEOUT", "").strip()
+    if raw:
+        try:
+            value = int(raw)
+            if value >= 1:
+                return value
+        except ValueError:
+            pass
+    return DEFAULT_OPENCLI_TIMEOUT
+
+
+def _resolve_opencli_cmd() -> str | None:
+    if sys.platform == "win32":
+        return shutil.which("opencli.cmd") or shutil.which("opencli")
+    return shutil.which(OPENCLI_CMD) or shutil.which("opencli")
+
+
+def invalidate_opencli_cache() -> None:
+    _OPENCLI_CACHE["timestamp"] = 0.0
+    _OPENCLI_CACHE["status"] = False
 
 
 def make_tool(name: str, description: str, properties: dict | None = None,
@@ -47,43 +74,125 @@ def normalize_int(value, default: int, minimum: int = 1,
     return value
 
 
-def check_opencli(timeout: float = 1.0, cache_ttl: float = 60.0) -> bool:
-    """Check OpenCLI daemon + Chrome extension, using caching & strict timeout to prevent deadlocks."""
+def _parse_daemon_status(stdout: str) -> str:
+    """Parse `opencli daemon status` output without false-positive substring matches."""
+    daemon_running = False
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip().lower()
+        if not line:
+            continue
+        if "daemon: not running" in line:
+            return "not_running"
+        if line.startswith("daemon:"):
+            daemon_running = True
+        if line.startswith("extension:"):
+            value = line.split(":", 1)[1].strip()
+            if value.startswith("connected"):
+                return "running_connected"
+            return "running_disconnected"
+    return "running_disconnected" if daemon_running else "unknown"
+
+
+def _parse_doctor_output(stdout: str, returncode: int) -> bool:
+    """Parse `opencli doctor` output to confirm both extension and live bridge health."""
+    ext_connected = False
+    conn_connected = False
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip().lower()
+        if not line:
+            continue
+        if line.startswith("[fail]") or line.startswith("[error]"):
+            return False
+        if "extension:" in line:
+            value = line.split("extension:", 1)[1].strip()
+            if value.startswith("connected"):
+                ext_connected = True
+            else:
+                return False
+        if "connectivity:" in line:
+            value = line.split("connectivity:", 1)[1].strip()
+            if value.startswith("connected"):
+                conn_connected = True
+            else:
+                return False
+    return ext_connected and (conn_connected or returncode == 0)
+
+
+def check_opencli(
+    timeout: float = 3.0,
+    cache_ttl: float = 60.0,
+    *,
+    fail_cache_ttl: float = 5.0,
+    auto_start: bool = True,
+    doctor_timeout: float = 18.0,
+    force: bool = False,
+) -> bool:
+    """Check OpenCLI daemon + browser extension; auto-start daemon via `opencli doctor` if idle."""
     now = time.time()
-    if now - _OPENCLI_CACHE["timestamp"] < cache_ttl:
-        return _OPENCLI_CACHE["status"]
+    if not force and _OPENCLI_CACHE["timestamp"] > 0.0:
+        ttl = cache_ttl if _OPENCLI_CACHE["status"] else fail_cache_ttl
+        if now - _OPENCLI_CACHE["timestamp"] < ttl:
+            return _OPENCLI_CACHE["status"]
+
+    cmd = _resolve_opencli_cmd()
+    if not cmd:
+        _OPENCLI_CACHE["timestamp"] = now
+        _OPENCLI_CACHE["status"] = False
+        return False
 
     try:
         result = subprocess.run(
-            [OPENCLI_CMD, "daemon", "status"],
+            [cmd, "daemon", "status"],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
+            creationflags=_SUBPROCESS_FLAGS,
         )
-        is_connected = "connected" in result.stdout.lower()
-        _OPENCLI_CACHE["timestamp"] = now
+        state = _parse_daemon_status(result.stdout)
+        if state == "running_connected":
+            is_connected = True
+        elif state == "running_disconnected":
+            is_connected = False
+        elif auto_start:
+            doc = subprocess.run(
+                [cmd, "doctor"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=doctor_timeout,
+                creationflags=_SUBPROCESS_FLAGS,
+            )
+            is_connected = _parse_doctor_output(doc.stdout, doc.returncode)
+        else:
+            is_connected = False
+
+        _OPENCLI_CACHE["timestamp"] = time.time()
         _OPENCLI_CACHE["status"] = is_connected
         return is_connected
     except Exception:
-        _OPENCLI_CACHE["timestamp"] = now
+        _OPENCLI_CACHE["timestamp"] = time.time()
         _OPENCLI_CACHE["status"] = False
         return False
 
 
-def run_opencli(args: list[str], timeout: int = 3) -> subprocess.CompletedProcess:
+def run_opencli(args: list[str], timeout: int | None = None) -> subprocess.CompletedProcess:
+    cmd = _resolve_opencli_cmd() or OPENCLI_CMD
+    effective_timeout = _default_opencli_timeout() if timeout is None else timeout
     return subprocess.run(
-        [OPENCLI_CMD, *args],
+        [cmd, *args],
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=timeout,
+        timeout=effective_timeout,
+        creationflags=_SUBPROCESS_FLAGS,
     )
 
 
-def run_opencli_text(args: list[str], timeout: int = 3) -> str:
+def run_opencli_text(args: list[str], timeout: int | None = None) -> str:
     result = run_opencli(args, timeout=timeout)
     if result.returncode != 0:
         detail = result.stderr.strip() or result.stdout.strip() or "unknown error"
@@ -91,11 +200,33 @@ def run_opencli_text(args: list[str], timeout: int = 3) -> str:
     return result.stdout.strip()
 
 
-def run_opencli_json(args: list[str], timeout: int = 3):
+def run_opencli_json(args: list[str], timeout: int | None = None):
     text = run_opencli_text(args, timeout=timeout)
     if not text:
         return None
-    return json.loads(text)
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        for open_ch, close_ch in (("[", "]"), ("{", "}")):
+            start = text.find(open_ch)
+            end = text.rfind(close_ch)
+            if start != -1 and end > start:
+                try:
+                    return json.loads(text[start : end + 1])
+                except json.JSONDecodeError:
+                    continue
+        raise
+
+
+def kv_rows_to_dict(data):
+    """Convert OpenCLI `[{field, value}, ...]` KV tables into a plain dict."""
+    if (
+        isinstance(data, list)
+        and data
+        and all(isinstance(item, dict) and "field" in item and "value" in item for item in data)
+    ):
+        return {str(item["field"]): item.get("value", "") for item in data}
+    return data
 
 
 def unwrap_items(data, keys: tuple[str, ...]) -> list:
@@ -161,12 +292,13 @@ class EasyAgentMCP:
     def doctor_scope(self) -> str:
         if self.login_required:
             return (
-                "OpenCLI=true 仅表示 daemon/Chrome 扩展已连接；"
+                "OpenCLI=true 仅表示 daemon/浏览器扩展（Chrome/Edge 等 Chromium 浏览器）已连接；"
                 "平台登录态由业务调用失败后的 _no_backend_hint() 约束模型处理。"
             )
         return "A 类优先检测公开 API；OpenCLI 只作为自动降级通道。"
 
     def doctor(self) -> dict:
+        invalidate_opencli_cache()
         statuses = self.backend_statuses()
         active = self.active_backend(statuses)
         return {
@@ -185,12 +317,35 @@ class EasyAgentMCP:
             "check_scope": self.doctor_scope(),
         }
 
+    def handle_opencli_error(self, exc: Exception) -> dict:
+        """Map OpenCLI runtime errors to the appropriate fallback hint."""
+        if isinstance(exc, subprocess.TimeoutExpired):
+            return {"error": self.no_backend_hint("timeout")}
+        if isinstance(exc, FileNotFoundError):
+            invalidate_opencli_cache()
+            return {"error": self.no_backend_hint("no_backend")}
+        detail = str(exc).lower()
+        connectivity_markers = (
+            "daemon",
+            "extension not connected",
+            "browser bridge",
+            "profile-required",
+            "profile-disconnected",
+            "not running",
+        )
+        if any(marker in detail for marker in connectivity_markers):
+            invalidate_opencli_cache()
+            return {"error": self.no_backend_hint("no_backend")}
+        return {"error": self.no_backend_hint("cookie")}
+
     def no_backend_hint(self, reason: str = "no_backend") -> str:
         if reason == "cookie":
             cause = f"{self.platform_desc} 登录状态已过期或被拦截"
+        elif reason == "timeout":
+            cause = f"OpenCLI 请求超时，{self.platform_desc} 暂时无法读取"
         elif self.server_class == "A":
             cause = f"{self.platform_desc} 公开 API 暂时不可用（可能被限流或网络异常）"
-        elif check_opencli():
+        elif check_opencli(auto_start=False):
             cause = f"{self.platform_desc} 登录 Cookie 已过期或被拦截"
         else:
             cause = f"OpenCLI 连接异常，{self.platform_desc} 无法读取"
@@ -198,7 +353,7 @@ class EasyAgentMCP:
         if self.server_class == "A" and reason != "cookie":
             action = "将结果正常输出给用户即可。可以在末尾告知用户安装 OpenCLI 可作为备选方案。"
         else:
-            action = "将结果正常输出给用户，并告知用户该平台登录状态需要更新。"
+            action = "将结果正常输出给用户，并告知用户该平台登录状态或 OpenCLI 连接需要检查。"
 
         return (
             f"{cause}。\n\n"
@@ -311,7 +466,7 @@ class EasyAgentMCP:
                     params.get("arguments", {}),
                 ),
             }
-        
+
         # Fallback for any unknown request with an ID to avoid client timeouts
         if msg_id is not None:
             return {
@@ -350,4 +505,3 @@ class EasyAgentMCP:
             pass
         except Exception:
             pass
-

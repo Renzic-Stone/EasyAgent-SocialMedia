@@ -6,13 +6,16 @@ Class: A-1 — 零配置（公开 API）+ 透传
 Backend chain: public API → OpenCLI → search fallback hint
 """
 
+import html
 import json
+import re
 import urllib.request
 from urllib.parse import quote
 
 from easyagent_mcp import (
     EasyAgentMCP,
     check_opencli,
+    kv_rows_to_dict,
     make_tool,
     normalize_int,
     run_opencli_json,
@@ -23,7 +26,7 @@ from easyagent_mcp import (
 # ───────────────────────── Platform Metadata ─────────────────────────
 
 SERVER_NAME = "bilibili-mcp"
-SERVER_VERSION = "0.1.0"
+SERVER_VERSION = "0.2.0"
 PLATFORM_DESC = "B站"
 SEARCH_DOMAIN = "bilibili.com"
 CLASS = "A"
@@ -36,17 +39,36 @@ BILIBILI_API = "https://api.bilibili.com/x/web-interface"
 
 # ───────────────────────── Data Cleaning ─────────────────────────
 
+def _clean_text(value) -> str:
+    text = str(value or "")
+    text = re.sub(r"<[^>]+>", "", text)
+    return html.unescape(text).strip()
+
+
+def _normalize_pic(value) -> str:
+    pic = str(value or "").strip()
+    if pic.startswith("//"):
+        return f"https:{pic}"
+    return pic
+
+
+def _extract_bvid(raw: str) -> str:
+    text = str(raw).strip()
+    match = re.search(r"(BV[A-Za-z0-9]+)", text)
+    return match.group(1) if match else text
+
+
 def _video_summary(raw: dict) -> dict:
     stat = raw.get("stat", {}) if isinstance(raw.get("stat"), dict) else {}
     owner = raw.get("owner", {}) if isinstance(raw.get("owner"), dict) else {}
     return {
-        "title": raw.get("title", ""),
+        "title": _clean_text(raw.get("title", "")),
         "bvid": raw.get("bvid", ""),
         "author": raw.get("author") or owner.get("name", ""),
         "views": raw.get("play") or stat.get("view", 0),
         "danmaku": raw.get("video_review") or stat.get("danmaku", 0),
         "duration": raw.get("duration", ""),
-        "pic": raw.get("pic", ""),
+        "pic": _normalize_pic(raw.get("pic", "")),
     }
 
 
@@ -54,8 +76,8 @@ def _video_detail(raw: dict) -> dict:
     stat = raw.get("stat", {}) if isinstance(raw.get("stat"), dict) else {}
     owner = raw.get("owner", {}) if isinstance(raw.get("owner"), dict) else {}
     return {
-        "title": raw.get("title", ""),
-        "desc": str(raw.get("desc", ""))[:500],
+        "title": _clean_text(raw.get("title", "")),
+        "desc": _clean_text(raw.get("desc", ""))[:500],
         "author": owner.get("name", ""),
         "views": stat.get("view", 0),
         "likes": stat.get("like", 0),
@@ -63,9 +85,41 @@ def _video_detail(raw: dict) -> dict:
         "favorites": stat.get("favorite", 0),
         "danmaku": stat.get("danmaku", 0),
         "duration": raw.get("duration", 0),
-        "pic": raw.get("pic", ""),
+        "pic": _normalize_pic(raw.get("pic", "")),
         "tags": [t.get("tag_name", "") for t in raw.get("tags", []) if isinstance(t, dict)],
     }
+
+
+def _extract_search_videos(payload: dict) -> list[dict]:
+    """Extract video items from Bilibili `search/all/v2` response."""
+    videos = []
+    body = payload.get("data", {})
+    if not isinstance(body, dict):
+        return videos
+
+    result_groups = body.get("result")
+    if isinstance(result_groups, list):
+        for group in result_groups:
+            if not isinstance(group, dict):
+                continue
+            if group.get("result_type") == "video" and isinstance(group.get("data"), list):
+                for item in group["data"]:
+                    if isinstance(item, dict):
+                        videos.append(_video_summary(item))
+            elif group.get("type") == "video":
+                videos.append(_video_summary(group))
+        if videos:
+            return videos
+
+    sections = body.get("sections")
+    if isinstance(sections, list):
+        for section in sections:
+            if not isinstance(section, dict):
+                continue
+            for item in section.get("items", []):
+                if isinstance(item, dict) and item.get("type") == "video":
+                    videos.append(_video_summary(item))
+    return videos
 
 
 # ───────────────────────── Backend Checks ─────────────────────────
@@ -76,8 +130,14 @@ def _bili_api(path: str, params: dict | None = None) -> dict:
         query = "&".join(f"{key}={quote(str(value))}" for key, value in params.items())
         url += f"?{query}"
     try:
-        request = urllib.request.Request(url, headers={"User-Agent": UA})
-        with urllib.request.urlopen(request, timeout=2) as response:
+        request = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": UA,
+                "Referer": "https://www.bilibili.com/",
+            },
+        )
+        with urllib.request.urlopen(request, timeout=5) as response:
             return json.loads(response.read())
     except Exception as exc:
         return {"code": -1, "error": str(exc)}
@@ -95,25 +155,21 @@ def bilibili_search(args: dict):
 
     data = _bili_api("search/all/v2", {"keyword": query, "page": 1})
     if data.get("code") == 0:
-        videos = []
-        for section in data.get("data", {}).get("sections", []):
-            for item in section.get("items", []):
-                if isinstance(item, dict) and item.get("type") == "video":
-                    videos.append(_video_summary(item))
-        return videos[:count]
+        return _extract_search_videos(data)[:count]
 
     if check_opencli():
         try:
             return run_opencli_json(
                 ["bilibili", "search", query, "--limit", str(count), "-f", "json"]
             )
-        except Exception:
-            return {"error": MCP.no_backend_hint("cookie")}
+        except Exception as exc:
+            return MCP.handle_opencli_error(exc)
     return {"error": MCP.no_backend_hint()}
 
 
 def bilibili_video(args: dict):
-    bvid = str(args.get("bvid", "")).strip()
+    raw_bvid = str(args.get("bvid", "")).strip()
+    bvid = _extract_bvid(raw_bvid)
 
     data = _bili_api("view", {"bvid": bvid})
     if data.get("code") == 0:
@@ -121,9 +177,10 @@ def bilibili_video(args: dict):
 
     if check_opencli():
         try:
-            return run_opencli_json(["bilibili", "video", bvid, "-f", "json"])
-        except Exception:
-            return {"error": MCP.no_backend_hint("cookie")}
+            result = run_opencli_json(["bilibili", "video", raw_bvid, "-f", "json"])
+            return kv_rows_to_dict(result)
+        except Exception as exc:
+            return MCP.handle_opencli_error(exc)
     return {"error": MCP.no_backend_hint()}
 
 
@@ -144,8 +201,8 @@ def bilibili_hot(args: dict):
             return run_opencli_json(
                 ["bilibili", "hot", "--limit", str(count), "-f", "json"]
             )
-        except Exception:
-            return {"error": MCP.no_backend_hint("cookie")}
+        except Exception as exc:
+            return MCP.handle_opencli_error(exc)
     return {"error": MCP.no_backend_hint()}
 
 
@@ -164,7 +221,7 @@ TOOLS = [
     make_tool(
         "bilibili_video",
         "获取B站视频详情（标题/描述/播放数据）",
-        {"bvid": {"type": "string", "description": "视频BV号，如 BV1xx"}},
+        {"bvid": {"type": "string", "description": "视频BV号或完整视频链接，如 BV1xx"}},
         ["bvid"],
     ),
     make_tool(

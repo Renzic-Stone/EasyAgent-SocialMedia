@@ -18,7 +18,7 @@ from easyagent_mcp import (
 # ───────────────────────── Platform Metadata ─────────────────────────
 
 SERVER_NAME = "x-mcp"
-SERVER_VERSION = "0.1.0"
+SERVER_VERSION = "0.2.0"
 PLATFORM_DESC = "X/Twitter"
 SEARCH_DOMAIN = "twitter.com"
 CLASS = "B"
@@ -30,6 +30,13 @@ BACKENDS = ["opencli"]
 
 def _passthrough_yaml(text: str, backend: str = "opencli") -> dict:
     return {"result": text.strip(), "format": "yaml", "_backend": backend}
+
+
+def _extract_tweet_id(url_or_id: str) -> str:
+    text = str(url_or_id).strip().split("?")[0].split("#")[0].rstrip("/")
+    if "/" in text:
+        return text.split("/")[-1]
+    return text
 
 
 # ───────────────────────── Backend Checks ─────────────────────────
@@ -49,12 +56,11 @@ def twitter_search(args: dict):
     count = normalize_int(args.get("count"), 5, minimum=1, maximum=50)
     try:
         text = run_opencli_text(
-            ["twitter", "search", query, "-f", "yaml", "-n", str(count)],
-            timeout=10,
+            ["twitter", "search", query, "--limit", str(count), "-f", "yaml"]
         )
         return _passthrough_yaml(text)
-    except Exception:
-        return {"error": MCP.no_backend_hint("cookie")}
+    except Exception as exc:
+        return MCP.handle_opencli_error(exc)
 
 
 def twitter_tweet(args: dict):
@@ -62,16 +68,12 @@ def twitter_tweet(args: dict):
     if error:
         return error
 
-    url = str(args.get("url", "")).strip()
-    tweet_id = url.rstrip("/").split("/")[-1].split("?")[0]
+    tweet_id = _extract_tweet_id(args.get("url", ""))
     try:
-        text = run_opencli_text(
-            ["twitter", "status", tweet_id, "-f", "yaml"],
-            timeout=10,
-        )
+        text = run_opencli_text(["twitter", "thread", tweet_id, "-f", "yaml"])
         return _passthrough_yaml(text)
-    except Exception:
-        return {"error": MCP.no_backend_hint("cookie")}
+    except Exception as exc:
+        return MCP.handle_opencli_error(exc)
 
 
 def twitter_user(args: dict):
@@ -80,14 +82,15 @@ def twitter_user(args: dict):
         return error
 
     username = str(args.get("username", "")).strip().lstrip("@")
+    command = ["twitter", "profile"]
+    if username:
+        command.append(username)
+    command.extend(["-f", "yaml"])
     try:
-        text = run_opencli_text(
-            ["twitter", "user", username, "-f", "yaml"],
-            timeout=10,
-        )
+        text = run_opencli_text(command)
         return _passthrough_yaml(text)
-    except Exception:
-        return {"error": MCP.no_backend_hint("cookie")}
+    except Exception as exc:
+        return MCP.handle_opencli_error(exc)
 
 
 # ───────────────────────── Tool Registry ─────────────────────────
@@ -104,18 +107,18 @@ TOOLS = [
     ),
     make_tool(
         "twitter_tweet",
-        "读取单条推文内容。",
+        "读取推文及其上下文对话（主贴与回复链）。",
         {
             "url": {
                 "type": "string",
-                "description": "推文完整 URL，如 https://x.com/user/status/1234567890",
+                "description": "推文完整 URL 或推文 ID，如 https://x.com/user/status/1234567890",
             }
         },
         ["url"],
     ),
     make_tool(
         "twitter_user",
-        "查询 X/Twitter 用户信息。",
+        "查询 X/Twitter 用户资料。",
         {"username": {"type": "string", "description": "用户名（不含 @ 前缀）"}},
         ["username"],
     ),

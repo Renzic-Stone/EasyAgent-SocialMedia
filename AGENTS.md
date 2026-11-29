@@ -10,11 +10,11 @@ Before installing or changing MCP configuration, you MUST:
 4. Register only the platforms selected by the user.
 5. Install or update OpenCLI automatically only when at least one selected platform is Class B.
 6. After registration, call each selected MCP's `doctor()` and report the result.
-7. Provide the clickable Chrome extension link when Class B platforms are selected:
+7. Provide the clickable browser extension link (works on Chrome, Edge, and other Chromium browsers) when Class B platforms are selected:
    https://chromewebstore.google.com/detail/opencli/ildkmabpimmkaediidaifkhjpohdnifk
 
 `doctor()` checks backend channel health, not full platform auth. For Class B servers,
-`opencli: true` means the OpenCLI daemon and Chrome extension are connected. It does
+`opencli: true` means the OpenCLI daemon and browser extension (Chrome/Edge/Chromium) are connected. It does
 not prove X, Xiaohongshu, or Reddit login state. Platform auth failures are intentionally
 handled by business-call errors and `_no_backend_hint()`, which instruct the model to
 use search fallback and tell the user to refresh login state.

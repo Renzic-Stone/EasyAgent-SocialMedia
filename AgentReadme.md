@@ -17,7 +17,7 @@ Agent 不能因为本机已经安装了 OpenCLI、已有旧 MCP 配置，或 REA
 1. A 类平台直接注册。
 2. B 类平台先执行 `npm install -g @jackwener/opencli`，再注册。
 3. 注册后调用所选 MCP 的 `doctor()`。
-4. 如果选择了 B 类平台，给用户 Chrome 扩展链接：
+4. 如果选择了 B 类平台，给用户浏览器扩展链接（Chrome / Edge 等 Chromium 浏览器均可直接安装）：
    https://chromewebstore.google.com/detail/opencli/ildkmabpimmkaediidaifkhjpohdnifk
 5. 用户安装扩展并登录网站后，再调用 `doctor()` 确认通道状态。
 

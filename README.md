@@ -106,7 +106,7 @@ Agent 请按以下流程执行：
    - [A 类] 零配置，直接注册即可使用
    - [B 类] 先 npm install -g @jackwener/opencli（OpenCLI），再注册
 4. 全部注册完成后，调每个 MCP 的 `doctor()` 确认后端通道状态
-5. 告知用户需装 Chrome 扩展，**必须提供可以直接点击的完整超链接**：
+5. 告知用户需装浏览器扩展（支持 Chrome / Edge 等 Chromium 浏览器），**必须提供可以直接点击的完整超链接**：
    https://chromewebstore.google.com/detail/opencli/ildkmabpimmkaediidaifkhjpohdnifk
 6. 用户装完扩展、登录对应网站后，调 `doctor()` 逐一确认通道；不要把 OpenCLI connected 直接等同于平台已登录
 7. 列出校验结果：
